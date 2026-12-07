@@ -1,0 +1,105 @@
+name: GPU tests (simulated H100)
+
+# The hosted runners have no GPU, so the CUDA tests (which skip when CUDA is
+# unavailable) never run there. This builds the extension for CUDA 13.0 and
+# runs the test suite on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). A simulator cannot reproduce
+# hardware-specific behavior or timing, so it complements real-GPU testing and
+# does not replace it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "csrc/**"
+      - "flash_softdtw/**"
+      - "tests/**"
+      - "setup.py"
+      - "pyproject.toml"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-sim:
+    name: pytest (CUDA 13.0, simulated H100)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated H100 and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install torch (CUDA 13.0 wheel) and test dependencies
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install torch --index-url https://download.pytorch.org/whl/cu130
+          pip install numpy pytest pytest-timeout ninja setuptools wheel
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      # 9.0+PTX makes torch pass -gencode for compute_90 (PTX), which the
+      # simulator runs. CUDA_HOME points the build at the real toolkit.
+      - name: Build the extension
+        env:
+          CUDA_HOME: /usr/local/cuda-13.0
+          TORCH_CUDA_ARCH_LIST: "9.0+PTX"
+          MAX_JOBS: "3"
+        run: pip install --no-build-isolation .
+
+      # Run from outside the checkout so the installed package is imported.
+      # --preload makes the simulator's CUDA libraries win over the ones in
+      # the torch wheel.
+      - name: Check that CUDA is available on the simulated H100
+        run: |
+          cd "$RUNNER_TEMP"
+          vgpu run --preload --gpu nvidia/h100 python -c \
+            "import torch; assert torch.cuda.is_available(); print(torch.cuda.get_device_name(0))" \
+            > "$RUNNER_TEMP/avail.out" 2> "$RUNNER_TEMP/avail.err" || { cat "$RUNNER_TEMP/avail.out" "$RUNNER_TEMP/avail.err"; exit 1; }
+          cat "$RUNNER_TEMP/avail.out"
+          if grep "VirtualGPU error" "$RUNNER_TEMP/avail.out" "$RUNNER_TEMP/avail.err"; then exit 1; fi
+
+      # The CUDA tests skip silently without a GPU, so the job checks that
+      # the CUDA cases ran and passed. The only skips allowed are the pyts
+      # comparison tests (pyts is not installed here).
+      - name: Run the tests on the simulated H100
+        run: |
+          mkdir "$RUNNER_TEMP/run"
+          cp -r tests "$RUNNER_TEMP/run/tests"
+          cd "$RUNNER_TEMP/run"
+          out="$RUNNER_TEMP/pytest.out"
+          err="$RUNNER_TEMP/pytest.err"
+          vgpu run --preload --gpu nvidia/h100 python -m pytest tests -v -rs \
+            --durations=15 --timeout=900 -p no:cacheprovider > "$out" 2> "$err" \
+            || { tail -n 80 "$out"; tail -n 40 "$err"; exit 1; }
+          tail -n 25 "$out"
+          if grep "VirtualGPU error" "$out" "$err"; then exit 1; fi
+          if grep -E "no CUDA-capable|CUDA is unavailable|needs CUDA" "$out" "$err"; then exit 1; fi
+          if grep "^SKIPPED" "$out" | grep -v "could not import 'pyts.metrics'"; then
+            echo "::error::a test other than the pyts ones was skipped"; exit 1
+          fi
+          cuda_passed=$(grep -E "cuda:0.*PASSED" "$out" | wc -l)
+          cuda_failed=$(grep -E "cuda:0.*(FAILED|ERROR)" "$out" | wc -l)
+          cuda_skipped=$(grep -E "cuda:0.*SKIPPED" "$out" | wc -l)
+          parity=$(grep -E "test_cuda.py.*PASSED" "$out" | wc -l)
+          echo "cuda:0 cases passed=$cuda_passed failed=$cuda_failed skipped=$cuda_skipped, test_cuda.py passed=$parity"
+          # Counts from the first green run: 207 cuda:0 cases, 32 in test_cuda.py.
+          test "$cuda_failed" -eq 0
+          test "$cuda_passed" -ge 207
+          test "$parity" -ge 32
